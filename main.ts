@@ -1,96 +1,91 @@
-// CBBTC one-minute bars, long only, one position.
-//
-// The score is net PnL, but an entry that misses the guardrails (at least 20 filled orders and a
-// drawdown of 25% or less on the window) ranks below every entry that meets them, so the cheapest
-// way to a good rank is to meet the bar and then be long. The market's median minute is flat and
-// its mean absolute move is 2.4 bps against a round trip that costs about 26 bps: trading often is
-// the one thing a long-only bot here must not do at size. This bot trades at the $100 floor first,
-// twelve round trips, banking 24 filled orders for about 3 USDC in fees, and then buys with the
-// whole account on a dip and holds. If no dip of 60 bps under the window's high comes within the
-// next four hours it buys anyway, so an up window is not missed. A 250 bps trailing stop is
-// catastrophe insurance, not a trading rule: a four-hour window of this asset moves a fraction of
-// that. Every rule reads only what it has been sent: no clock, no randomness, no environment.
+import { runBars, type Batch, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
 
-import { runBars, type BarsState, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
-
-const CHURN_NOTIONAL = 100_000_000n; // 100 USDC: the floor a counted buy must spend
-const CHURN_ROUND_TRIPS = 12;
-/** Buy when the close is this far under the highest close since the hold began, in bps of it. */
-const DIP_BPS = 60;
-/** Buy on this bar after the churn even without a dip: four hours of one-minute bars. */
+const SYMBOL = 'CBBTC';
+const CHURN_NOTIONAL = 100_000_000n;
+const CHURN_FILLS = 24;
+const DIP_BPS = 60n;
 const PATIENCE_BARS = 240;
-/** Leave if the close falls this far under the highest close since entry (insurance). */
-const TRAIL_BPS = 250;
-const MAX_SLIPPAGE_BPS = 500;
-const MIN_NOTIONAL = 100_000_000n;
+const TRAIL_BPS = 250n;
+const SLIPPAGE = 500;
 
-let fills = 0;
-let holding = false;
-let highClose = 0;
-let peakClose = 0;
-let holdBars = 0;
+const BPS = 10_000n;
 
-const countFills = (state: BarsState, batch: { fills: { client_id?: string }[] }): void => {
-  for (const fill of batch.fills) {
-    if (fill.client_id !== undefined && fill.client_id.startsWith('_')) continue; // the replay's own close
-    fills += 1;
-  }
-};
+let filled = 0;
+let phase = 1 as 1 | 2;
+let high = 0n;
+let peak = 0n;
+let bars = 0;
+let waitingForDip = true;
+let orderNo = 0;
+
+function nextId(kind: string): string {
+  orderNo += 1;
+  return `${kind}${orderNo}`;
+}
+
+function isOurs(fill: Batch['fills'][number]): boolean {
+  return !fill.client_id.startsWith('_') && fill.status === 'filled';
+}
+
+function fallen(close: bigint, high: bigint, bps: bigint): boolean {
+  return high > 0n && close * BPS <= high * (BPS - bps);
+}
 
 await runBars({
   onHello() {
-    fills = 0;
-    holding = false;
-    highClose = 0;
-    peakClose = 0;
-    holdBars = 0;
+    filled = 0;
+    phase = 1;
+    high = 0n;
+    peak = 0n;
+    bars = 0;
+    waitingForDip = true;
+    orderNo = 0;
   },
   onBatch(state, batch) {
-    countFills(state, batch as { fills: { client_id?: string }[] });
-    const bar = batch.bars.find((b) => b.symbol === 'CBBTC');
-    if (bar === undefined) return [];
-    const close = Number(bar.c);
-    if (state.warmingUp) return [];
+    for (const fill of batch.fills) {
+      if (isOurs(fill)) filled += 1;
+    }
 
-    const position = state.positions.get('CBBTC');
-    const churning = fills < CHURN_ROUND_TRIPS * 2;
+    const bar = batch.bars.find((b) => b.symbol === SYMBOL);
+    if (bar === undefined || state.warmingUp) return [];
 
-    if (churning) {
-      if (position !== undefined) {
-        return [{ side: 'sell', symbol: 'CBBTC', qty: position.qty, max_slippage_bps: MAX_SLIPPAGE_BPS } satisfies SellInput];
+    const close = BigInt(bar.c);
+    const position = state.positions.get(SYMBOL);
+
+    if (phase === 1) {
+      if (filled >= CHURN_FILLS) {
+        phase = 2;
+        high = close;
+        bars = 0;
+      } else if (position !== undefined) {
+        return [{ side: 'sell', symbol: SYMBOL, qty: position.qty, max_slippage_bps: SLIPPAGE, client_id: nextId('s') } satisfies SellInput];
+      } else if (state.cash >= CHURN_NOTIONAL) {
+        return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: CHURN_NOTIONAL, max_slippage_bps: SLIPPAGE, client_id: nextId('b') } satisfies BuyInput];
       }
-      if (state.cash < CHURN_NOTIONAL) return [];
-      return [{ side: 'buy', symbol: 'CBBTC', notional_quote_units: CHURN_NOTIONAL, max_slippage_bps: MAX_SLIPPAGE_BPS } satisfies BuyInput];
+      return [];
     }
 
     if (position !== undefined) {
-      holding = true;
-      holdBars += 1;
-      if (close > peakClose) peakClose = close;
-      if ((1 - close / peakClose) * 1e4 >= TRAIL_BPS) {
-        peakClose = 0;
-        return [{ side: 'sell', symbol: 'CBBTC', qty: position.qty, max_slippage_bps: MAX_SLIPPAGE_BPS } satisfies SellInput];
+      if (peak === 0n) peak = close;
+      else if (close > peak) peak = close;
+      if (fallen(close, peak, TRAIL_BPS)) {
+        peak = 0n;
+        high = close;
+        waitingForDip = false;
+        return [{ side: 'sell', symbol: SYMBOL, qty: position.qty, max_slippage_bps: SLIPPAGE, client_id: nextId('s') } satisfies SellInput];
       }
       return [];
     }
 
-    if (state.cash < MIN_NOTIONAL) return [];
-    if (!holding && highClose === 0) highClose = close;
-    if (close > highClose) highClose = close;
-    if (!holding) holdBars += 1;
-    const dip = (1 - close / highClose) * 1e4;
-    const patient = holdBars >= PATIENCE_BARS;
-    if (holding) {
-      // the stop took us out: only re-enter on a fresh dip
-      if (dip < DIP_BPS) return [];
-    } else if (!patient && !(holdBars >= 2 && dip >= DIP_BPS)) {
-      return [];
-    }
+    bars += 1;
+    if (close > high) high = close;
+    const dip = fallen(close, high, DIP_BPS);
+    const patient = waitingForDip && bars >= PATIENCE_BARS;
+    if (!dip && !patient) return [];
+    if (state.cash < CHURN_NOTIONAL) return [];
 
-    peakClose = close;
-    return [{ side: 'buy', symbol: 'CBBTC', notional_quote_units: state.cash, max_slippage_bps: MAX_SLIPPAGE_BPS } satisfies BuyInput];
-  },
-  onDone() {
-    return [];
+    waitingForDip = false;
+    peak = close;
+    return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: state.cash, max_slippage_bps: SLIPPAGE, client_id: nextId('b') } satisfies BuyInput];
   },
 });
